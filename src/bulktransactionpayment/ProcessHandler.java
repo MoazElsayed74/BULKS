@@ -6,343 +6,659 @@ import java.sql.*;
 import java.util.*;
 
 public class ProcessHandler implements HttpHandler {
+
     @Override
     public void handle(HttpExchange t) throws IOException {
-        String contentType = t.getRequestHeaders().getFirst("Content-Type");
-        String body = JsonUtil.readBody(t.getRequestBody());
-
-        String companyAccount = "";
-        String branchCode = "";
-        String csvContent = "";
-
-        System.out.println("=== PROCESS REQUEST ===");
-        System.out.println("Content-Type: " + contentType);
-
-        if (contentType != null && contentType.contains("multipart/form-data")) {
-            String boundary = "";
-            for (String part : contentType.split(";")) {
-                part = part.trim();
-                if (part.startsWith("boundary=")) {
-                    boundary = part.substring("boundary=".length()).trim();
-                    if (boundary.startsWith("\"") && boundary.endsWith("\"")) {
-                        boundary = boundary.substring(1, boundary.length() - 1);
-                    }
-                }
-            }
-            Map<String, String> parts = DBHelper.parseMultipart(body, boundary);
-            System.out.println("Parsed fields: " + parts.keySet());
-
-            companyAccount = parts.getOrDefault("companyAccount", "").trim();
-            if (companyAccount.isEmpty()) companyAccount = parts.getOrDefault("company", "").trim();
-
-            branchCode = parts.getOrDefault("branchCode", "").trim();
-            if (branchCode.isEmpty()) branchCode = parts.getOrDefault("branch", "").trim();
-
-            for (String key : new String[]{"csv", "csvFile", "file", "batchFile",
-                    "csvContent", "csvData", "payrollFile"}) {
-                String val = parts.getOrDefault(key, "").trim();
-                if (!val.isEmpty() && val.contains(",")) {
-                    csvContent = val;
-                    break;
-                }
-            }
-            if (csvContent.isEmpty()) {
-                for (Map.Entry<String, String> entry : parts.entrySet()) {
-                    String key = entry.getKey();
-                    String val = entry.getValue();
-                    if ("companyAccount".equals(key) || "company".equals(key)
-                            || "branchCode".equals(key) || "branch".equals(key)) continue;
-                    if (val.contains(",") && val.contains("\n") && val.length() > csvContent.length()) {
-                        csvContent = val.trim();
-                    }
-                }
-            }
-        } else if (contentType != null && contentType.contains("application/json")) {
-            companyAccount = JsonUtil.extractJsonValue(body, "companyAccount");
-            branchCode     = JsonUtil.extractJsonValue(body, "branchCode");
-            csvContent     = JsonUtil.extractJsonValue(body, "csv");
-            if (csvContent.isEmpty()) csvContent = JsonUtil.extractJsonValue(body, "csvContent");
-        } else {
-            Map<String, String> form = DBHelper.parseForm(body);
-            companyAccount = form.getOrDefault("companyAccount", "").trim();
-            branchCode     = form.getOrDefault("branchCode", "").trim();
-            csvContent     = form.getOrDefault("csv", "").trim();
-            if (csvContent.isEmpty()) csvContent = form.getOrDefault("csvContent", "").trim();
-        }
-
-        if (branchCode == null || branchCode.isEmpty()) branchCode = AppConfig.DEFAULT_BRANCH;
-
-        if (companyAccount.isEmpty()) {
-            JsonUtil.sendJson(t, "{\"error\":\"Company account is required\"}");
-            return;
-        }
-        if (csvContent.isEmpty()) {
-            JsonUtil.sendJson(t, "{\"error\":\"No CSV content received. Check file upload.\"}");
+        if (!"POST".equalsIgnoreCase(t.getRequestMethod())) {
+            JsonUtil.sendJson(t, 405, "{\"error\":\"Method not allowed\"}");
             return;
         }
 
-        // ---- EOD CHECK ----
-        if (DBHelper.isEodRunning()) {
-            JsonUtil.sendJson(t, "{\"error\":\"System is currently in EOD processing. Please try again later.\"}");
-            return;
-        }
-
-        // ---- PARSE CSV ----
-        BufferedReader br = new BufferedReader(new StringReader(csvContent));
-        String headerLine;
-        try { headerLine = br.readLine(); }
-        catch (Exception e) { JsonUtil.sendJson(t, "{\"error\":\"Invalid CSV\"}"); return; }
-
-        if (headerLine == null || headerLine.trim().isEmpty()) {
-            JsonUtil.sendJson(t, "{\"error\":\"CSV header is empty\"}");
-            return;
-        }
-
-        int[] colIdx = CsvUtil.resolveCsvColumns(headerLine);
-        int nameIdx  = CsvUtil.resolveNameColumn(headerLine);
-
-        if (colIdx[0] < 0 || colIdx[1] < 0) {
-            JsonUtil.sendJson(t, "{\"error\":\"CSV must have account_number and amount columns.\"}");
-            return;
-        }
-
-        List<PayrollRecord> allRecords = new ArrayList<>();
-        String line;
-        int lineNum = 1;
         try {
-            while ((line = br.readLine()) != null) {
-                if (line.trim().isEmpty()) continue;
-                lineNum++;
-                String[] cols = line.split(",", -1);
-                if (cols.length <= colIdx[0] || cols.length <= colIdx[1]) continue;
-                String acc  = CsvUtil.stripQuotes(cols[colIdx[0]].trim());
-                String name = nameIdx >= 0 && nameIdx < cols.length
-                        ? CsvUtil.stripQuotes(cols[nameIdx].trim()) : "N/A";
-                String amtStr = cols[colIdx[1]].replaceAll("[^\\d.\\-]", "");
-                if (amtStr.isEmpty()) continue;
-                double amt = Double.parseDouble(amtStr);
-                allRecords.add(new PayrollRecord(acc, name, amt, AppConfig.DEFAULT_CCY, lineNum));
+            String body = JsonUtil.readBody(t);
+            String companyAccount = JsonUtil.extractJsonValue(body, "companyAccount");
+            String branchCode     = JsonUtil.extractJsonValue(body, "branchCode");
+            String csvData        = JsonUtil.extractJsonValue(body, "csv");
+            String paymentType    = JsonUtil.extractJsonValue(body, "paymentType");
+
+            // Default values
+            if (branchCode == null || branchCode.isEmpty()) branchCode = AppConfig.DEFAULT_BRANCH;
+            if (paymentType == null || paymentType.isEmpty()) paymentType = "INTERNAL";
+            paymentType = paymentType.toUpperCase().trim();
+
+            // Validate inputs
+            if (companyAccount == null || companyAccount.isEmpty()) {
+                JsonUtil.sendJson(t, 400, "{\"error\":\"Company account is required\"}");
+                return;
             }
-        } catch (Exception e) {
-            JsonUtil.sendJson(t, "{\"error\":\"CSV parse error at line " + lineNum
-                    + ": " + JsonUtil.escapeJson(e.getMessage()) + "\"}");
-            return;
-        }
-
-        if (allRecords.isEmpty()) {
-            JsonUtil.sendJson(t, "{\"error\":\"No records in CSV\"}");
-            return;
-        }
-
-        double totalAmount = 0;
-        for (PayrollRecord r : allRecords) {
-            if (r.amount > 0) totalAmount += r.amount;
-        }
-
-        String batchId = "BATCH-" + System.currentTimeMillis();
-        int total = allRecords.size(), success = 0, failed = 0, skipped = 0, suspense = 0;
-        double successAmount = 0, suspenseAmount = 0;
-        String companyBalanceBefore = "N/A", companyBalanceAfter = "N/A";
-
-        try (Connection conn = DBHelper.getConnection()) {
-            conn.setAutoCommit(false);
-
-            // ---- Get balance before ----
-            try (PreparedStatement psB = conn.prepareStatement(
-                    "SELECT ACY_CURR_BALANCE FROM FCUB147.STTM_CUST_ACCOUNT WHERE CUST_AC_NO=?")) {
-                psB.setString(1, companyAccount);
-                try (ResultSet rs = psB.executeQuery()) {
-                    if (rs.next()) companyBalanceBefore = String.format("%.2f", rs.getDouble(1));
-                }
-            }
-
-            // ---- Validate Company ----
-            ValidationResult compVal = ValidationEngine.validateCompanyAccount(
-                    conn, companyAccount, totalAmount);
-            if (!compVal.valid) {
-                conn.rollback(); conn.setAutoCommit(true);
-                DBHelper.auditAutoCommit("VALIDATION_FAIL", "BATCH", batchId,
-                        compVal.errorMessage, "SYSTEM");
-                JsonUtil.sendJson(t, "{\"error\":\"" + JsonUtil.escapeJson(compVal.errorMessage) + "\"}");
+            if (csvData == null || csvData.isEmpty()) {
+                JsonUtil.sendJson(t, 400, "{\"error\":\"CSV data is required\"}");
                 return;
             }
 
-            // ---- Insert Batch ----
-            try (PreparedStatement ps = conn.prepareStatement(
-                    "INSERT INTO PAYROLL_BATCHES (BATCH_ID, COMPANY_ACCOUNT, "
-                            + "TOTAL_EMPLOYEES, TOTAL_AMOUNT, STATUS, CREATED_BY) "
-                            + "VALUES (?, ?, ?, ?, 'PROCESSING', 'OPERATOR')")) {
-                ps.setString(1, batchId);
-                ps.setString(2, companyAccount);
-                ps.setInt(3, total);
-                ps.setDouble(4, totalAmount);
-                ps.executeUpdate();
-            }
-            conn.commit();
+            System.out.println("[Process] Type=" + paymentType
+                    + " Company=" + companyAccount + " Branch=" + branchCode);
 
-            DBHelper.audit(conn, "BATCH_UPLOAD", "BATCH", batchId,
-                    "Records: " + total + ", Amount: " + totalAmount, "OPERATOR");
-
-            // ---- Duplicate Cache ----
-            Set<String> paidCache = new HashSet<>();
-            try (Statement st = conn.createStatement();
-                 ResultSet rs = st.executeQuery(
-                         "SELECT EMPLOYEE_ACCOUNT FROM PAYROLL_TRANSACTIONS WHERE FLEXCUBE_STATUS='SUCCESS'")) {
-                while (rs.next()) paidCache.add(rs.getString(1));
-            }
-            Set<String> batchAccountSet = new HashSet<>();
-
-            String logSql = "INSERT INTO PAYROLL_TRANSACTIONS (TRANSACTION_ID, BATCH_ID, "
-                    + "EMPLOYEE_ACCOUNT, EMPLOYEE_NAME, AMOUNT, CURRENCY, FLEXCUBE_STATUS, "
-                    + "ERROR_MESSAGE) VALUES (?,?,?,?,?,?,?,?)";
-            PreparedStatement psLog = conn.prepareStatement(logSql);
-
-            List<PayrollRecord> chunk = new ArrayList<>();
-            int chunkNum = 0;
-
-            for (int i = 0; i < allRecords.size(); i++) {
-                PayrollRecord rec = allRecords.get(i);
-                String txnId = "TXN-" + UUID.randomUUID().toString()
-                        .substring(0, 8).toUpperCase();
-
-                // Layer 1: Duplicate
-                if (paidCache.contains(rec.account) || batchAccountSet.contains(rec.account)) {
-                    skipped++;
-                    logTxn(psLog, txnId, batchId, rec, "SKIPPED", "Duplicate account: " + rec.account);
-                    continue;
-                }
-
-                // Layer 2: Amount
-                ValidationResult amtVal = ValidationEngine.validateAmount(rec.amount);
-                if (!amtVal.valid) {
-                    failed++;
-                    logTxn(psLog, txnId, batchId, rec, "FAILED", amtVal.errorMessage);
-                    continue;
-                }
-
-                // Layer 3: Account Exists
-                ValidationResult existsVal = ValidationEngine.validateAccountExists(conn, rec.account);
-                if (!existsVal.valid) {
-                    suspense++;
-                    suspenseAmount += rec.amount;
-                    logTxn(psLog, txnId, batchId, rec, "SUSPENSE", existsVal.errorMessage);
-                    psLog.executeBatch(); conn.commit();
-                    FlexCubeService.createSuspenseEntry(conn, txnId, batchId,
-                            rec.account, rec.amount, existsVal.errorMessage);
-                    conn.commit();
-                    continue;
-                }
-
-                // Layer 4: Account Active
-                ValidationResult activeVal = ValidationEngine.validateAccountActive(conn, rec.account);
-                if (!activeVal.valid) {
-                    suspense++;
-                    suspenseAmount += rec.amount;
-                    logTxn(psLog, txnId, batchId, rec, "SUSPENSE", activeVal.errorMessage);
-                    psLog.executeBatch(); conn.commit();
-                    FlexCubeService.createSuspenseEntry(conn, txnId, batchId,
-                            rec.account, rec.amount, activeVal.errorMessage);
-                    conn.commit();
-                    continue;
-                }
-
-                // ALL PASSED
-                chunk.add(rec);
-                successAmount += rec.amount;
-                logTxn(psLog, txnId, batchId, rec, "SUCCESS", "Inserted into DETB_UPLOAD_RTL_TELLER");
-                batchAccountSet.add(rec.account);
-                paidCache.add(rec.account);
-                success++;
-
-                // Simulate actual balance movement
-                try {
-                    FlexCubeService.simulateBalanceUpdate(conn,
-                            companyAccount, rec.account, rec.amount);
-                } catch (Exception balEx) {
-                    System.err.println("Balance sim failed for " + rec.account + ": " + balEx.getMessage());
-                }
-
-                if (chunk.size() >= AppConfig.CHUNK_SIZE) {
-                    chunkNum++;
-                    FlexCubeService.insertIntoFlexcubeTeller(conn, chunk, batchId,
-                            companyAccount, branchCode);
-                    psLog.executeBatch(); conn.commit();
-                    chunk.clear();
-                }
+            // Route to correct processor
+            String result;
+            switch (paymentType) {
+                case "ACH":
+                    result = processACH(csvData, companyAccount, branchCode);
+                    break;
+                case "WALKIN":
+                    result = processWalkin(csvData, companyAccount, branchCode);
+                    break;
+                case "INTERNAL":
+                default:
+                    result = processInternal(csvData, companyAccount, branchCode);
+                    break;
             }
 
-            if (!chunk.isEmpty()) {
-                FlexCubeService.insertIntoFlexcubeTeller(conn, chunk, batchId,
-                        companyAccount, branchCode);
-            }
-            psLog.executeBatch(); conn.commit();
-
-            if (suspenseAmount > 0) {
-                FlexCubeService.insertSuspenseIntoFlexcube(conn, batchId,
-                        suspenseAmount, branchCode);
-                conn.commit();
-            }
-
-            // Company balance after
-            try (PreparedStatement psB = conn.prepareStatement(
-                    "SELECT ACY_CURR_BALANCE FROM FCUB147.STTM_CUST_ACCOUNT WHERE CUST_AC_NO=?")) {
-                psB.setString(1, companyAccount);
-                try (ResultSet rs = psB.executeQuery()) {
-                    if (rs.next()) companyBalanceAfter = String.format("%.2f", rs.getDouble(1));
-                }
-            }
-
-            // Update batch
-            try (PreparedStatement ps = conn.prepareStatement(
-                    "UPDATE PAYROLL_BATCHES SET SUCCESS_COUNT=?, FAILED_COUNT=?, "
-                            + "SKIPPED_COUNT=?, SUSPENSE_COUNT=?, STATUS='COMPLETED', "
-                            + "PROCESSED_AT=CURRENT_TIMESTAMP WHERE BATCH_ID=?")) {
-                ps.setInt(1, success); ps.setInt(2, failed);
-                ps.setInt(3, skipped); ps.setInt(4, suspense);
-                ps.setString(5, batchId);
-                ps.executeUpdate(); conn.commit();
-            }
-
-            DBHelper.audit(conn, "BATCH_COMPLETED", "BATCH", batchId,
-                    String.format("S=%d F=%d SK=%d SU=%d Amount=%.2f",
-                            success, failed, skipped, suspense, successAmount), "OPERATOR");
-
-            psLog.close();
-            conn.setAutoCommit(true);
+            JsonUtil.sendJson(t, 200, result);
 
         } catch (Exception e) {
             e.printStackTrace();
-            try (Connection c2 = DBHelper.getConnection()) {
-                try (PreparedStatement ps = c2.prepareStatement(
-                        "UPDATE PAYROLL_BATCHES SET STATUS='FAILED' WHERE BATCH_ID=?")) {
-                    ps.setString(1, batchId); ps.executeUpdate();
-                }
-            } catch (Exception ex) { ex.printStackTrace(); }
-            failed = total; success = 0; skipped = 0; suspense = 0;
+            JsonUtil.sendJson(t, 500,
+                    "{\"error\":\"" + JsonUtil.escapeJson(e.getMessage()) + "\"}");
         }
-
-        String json = String.format(
-                "{\"batchId\":\"%s\",\"total\":%d,\"totalAmount\":\"%.2f\","
-                        + "\"successAmount\":\"%.2f\",\"suspenseAmount\":\"%.2f\","
-                        + "\"success\":%d,\"skipped\":%d,\"failed\":%d,\"suspense\":%d,"
-                        + "\"successCount\":%d,\"failedCount\":%d,\"skippedCount\":%d,\"suspenseCount\":%d,"
-                        + "\"totalRecords\":%d,\"message\":\"Batch processed successfully\","
-                        + "\"companyBalanceBefore\":\"%s\",\"companyBalanceAfter\":\"%s\"}",
-                batchId, total, totalAmount, successAmount, suspenseAmount,
-                success, skipped, failed, suspense,
-                success, failed, skipped, suspense, total,
-                companyBalanceBefore, companyBalanceAfter);
-        JsonUtil.sendJson(t, json);
     }
 
-    private void logTxn(PreparedStatement ps, String txnId,
-                        String batchId, PayrollRecord rec, String status,
-                        String msg) throws SQLException {
-        ps.setString(1, txnId); ps.setString(2, batchId);
-        ps.setString(3, rec.account); ps.setString(4, rec.employeeName);
-        ps.setDouble(5, rec.amount); ps.setString(6, rec.currency);
-        ps.setString(7, status);
-        ps.setString(8, msg != null && msg.length() > 490 ? msg.substring(0, 490) : msg);
-        ps.addBatch();
+    // ================================================================
+    // ================== INTERNAL PROCESSING (EXISTING LOGIC) ========
+    // ================================================================
+
+    private String processInternal(String csvData, String companyAccount,
+                                   String branchCode) throws Exception {
+
+        String[] lines = csvData.split("\n");
+        if (lines.length < 2) return "{\"error\":\"CSV has no data rows\"}";
+
+        String headerLine = lines[0].trim();
+        int[] cols = CsvUtil.resolveCsvColumns(headerLine);
+        int nameCol = CsvUtil.resolveNameColumn(headerLine);
+        int accIdx = cols[0], amtIdx = cols[1];
+
+        if (accIdx < 0 || amtIdx < 0) {
+            return "{\"error\":\"CSV missing account_number or amount column\"}";
+        }
+
+        // Parse records
+        List<PayrollRecord> records = new ArrayList<>();
+        for (int i = 1; i < lines.length; i++) {
+            String line = lines[i].trim();
+            if (line.isEmpty()) continue;
+            String[] parts = line.split(",");
+
+            String account = accIdx < parts.length ? CsvUtil.stripQuotes(parts[accIdx]) : "";
+            String name = nameCol >= 0 && nameCol < parts.length
+                    ? CsvUtil.stripQuotes(parts[nameCol]) : "Unknown";
+            double amount = 0;
+            try {
+                amount = Double.parseDouble(
+                        CsvUtil.stripQuotes(amtIdx < parts.length ? parts[amtIdx] : "0")
+                                .replaceAll("[^0-9.\\-]", ""));
+            } catch (NumberFormatException e) { /* skip */ }
+
+            if (!account.isEmpty()) {
+                records.add(new PayrollRecord(account, name, amount, "EGP", i + 1));
+            }
+        }
+
+        if (records.isEmpty()) return "{\"error\":\"No valid records found in CSV\"}";
+
+        // Process with database
+        try (Connection conn = DBHelper.getConnection()) {
+            conn.setAutoCommit(false);
+
+            // Validate company account
+            String companyError = validateCompanyAccount(conn, companyAccount, records);
+            if (companyError != null) return companyError;
+
+            // Get balance before
+            double balanceBefore = getBalance(conn, companyAccount);
+
+            // Generate batch ID
+            String batchId = "BATCH-" + System.currentTimeMillis();
+
+            // Create batch record
+            createBatch(conn, batchId, companyAccount, records.size(),
+                    AppConfig.PAY_TYPE_INTERNAL);
+
+            // Load paid cache
+            Set<String> paidCache = ValidationEngine.loadPaidCache(conn);
+            Set<String> batchAccountSet = new HashSet<>();
+
+            // Process each record
+            List<PayrollRecord> validRecords = new ArrayList<>();
+            int successCount = 0, failedCount = 0, skippedCount = 0, suspenseCount = 0;
+            double successAmount = 0, suspenseAmount = 0;
+
+            for (PayrollRecord rec : records) {
+                ValidationResult vr = ValidationEngine.validateInternal(
+                        conn, rec, paidCache, batchAccountSet);
+
+                if (vr.valid) {
+                    validRecords.add(rec);
+                    batchAccountSet.add(rec.account);
+                    successCount++;
+                    successAmount += rec.amount;
+
+                    // Log success transaction
+                    logTransaction(conn, batchId, rec.account, rec.employeeName,
+                            rec.amount, "SUCCESS", null);
+
+                } else if ("DUPLICATE".equals(vr.errorCode)) {
+                    skippedCount++;
+                    logTransaction(conn, batchId, rec.account, rec.employeeName,
+                            rec.amount, "SKIPPED", vr.errorMessage);
+
+                } else if ("INVALID_AMOUNT".equals(vr.errorCode)
+                        || "AMOUNT_EXCEEDED".equals(vr.errorCode)) {
+                    failedCount++;
+                    logTransaction(conn, batchId, rec.account, rec.employeeName,
+                            rec.amount, "FAILED", vr.errorMessage);
+
+                } else {
+                    // Account not found or blocked → SUSPENSE
+                    suspenseCount++;
+                    suspenseAmount += rec.amount;
+
+                    String txnId = logTransaction(conn, batchId, rec.account,
+                            rec.employeeName, rec.amount, "SUSPENSE", vr.errorMessage);
+
+                    FlexCubeService.createSuspenseEntry(conn, txnId, batchId,
+                            rec.account, rec.amount, vr.errorMessage);
+
+                    FlexCubeService.insertSuspenseIntoFlexcube(conn, batchId,
+                            rec.amount, branchCode);
+                }
+            }
+
+            // Insert valid records into FlexCube (chunked)
+            if (!validRecords.isEmpty()) {
+                for (int i = 0; i < validRecords.size(); i += AppConfig.CHUNK_SIZE) {
+                    int end = Math.min(i + AppConfig.CHUNK_SIZE, validRecords.size());
+                    List<PayrollRecord> chunk = validRecords.subList(i, end);
+                    FlexCubeService.insertIntoFlexcubeTeller(
+                            conn, chunk, batchId, companyAccount, branchCode);
+                }
+
+                // Simulate balance update
+                simulateBalanceUpdate(conn, companyAccount, validRecords);
+            }
+
+            // Update batch
+            updateBatch(conn, batchId, successCount, failedCount,
+                    skippedCount, suspenseCount, successAmount);
+
+            // Audit
+            DBHelper.insertAudit(conn, "BATCH_COMPLETED", "BATCH", batchId,
+                    "Internal batch: S=" + successCount + " F=" + failedCount
+                            + " SK=" + skippedCount + " SU=" + suspenseCount,
+                    "SYSTEM", "127.0.0.1");
+
+            conn.commit();
+
+            double balanceAfter = getBalance(conn, companyAccount);
+
+            return buildResponse(batchId, records.size(), successCount,
+                    failedCount, skippedCount, suspenseCount,
+                    successAmount, suspenseAmount,
+                    balanceBefore, balanceAfter, "INTERNAL");
+        }
+    }
+
+    // ================================================================
+    // ================== ACH PROCESSING (NEW) ========================
+    // ================================================================
+
+    private String processACH(String csvData, String companyAccount,
+                              String branchCode) throws Exception {
+
+        String[] lines = csvData.split("\n");
+        if (lines.length < 2) return "{\"error\":\"CSV has no data rows\"}";
+
+        String headerLine = lines[0].trim();
+        int[] cols = CsvUtil.resolveACHColumns(headerLine);
+        int nameCol = CsvUtil.resolveNameColumn(headerLine);
+        int ibanIdx = cols[0], bankIdx = cols[1], amtIdx = cols[2];
+
+        if (ibanIdx < 0) return "{\"error\":\"CSV missing 'iban' column\"}";
+        if (amtIdx < 0) return "{\"error\":\"CSV missing 'amount' column\"}";
+
+        // Parse records
+        List<ACHRecord> records = new ArrayList<>();
+        for (int i = 1; i < lines.length; i++) {
+            String line = lines[i].trim();
+            if (line.isEmpty()) continue;
+            String[] parts = line.split(",");
+
+            String name = nameCol >= 0 && nameCol < parts.length
+                    ? CsvUtil.stripQuotes(parts[nameCol]) : "Unknown";
+            String iban = ibanIdx < parts.length
+                    ? CsvUtil.stripQuotes(parts[ibanIdx]).replaceAll("\\s+", "").toUpperCase() : "";
+            String bankCode = bankIdx >= 0 && bankIdx < parts.length
+                    ? CsvUtil.stripQuotes(parts[bankIdx]) : "";
+            double amount = 0;
+            try {
+                amount = Double.parseDouble(
+                        CsvUtil.stripQuotes(amtIdx < parts.length ? parts[amtIdx] : "0")
+                                .replaceAll("[^0-9.\\-]", ""));
+            } catch (NumberFormatException e) { /* skip */ }
+
+            if (!iban.isEmpty()) {
+                records.add(new ACHRecord(name, iban, bankCode, amount, "EGP", i + 1));
+            }
+        }
+
+        if (records.isEmpty()) return "{\"error\":\"No valid ACH records found\"}";
+
+        // Process with database
+        try (Connection conn = DBHelper.getConnection()) {
+            conn.setAutoCommit(false);
+
+            // Validate company account
+            String companyError = validateCompanyAccount(conn, companyAccount, records);
+            if (companyError != null) return companyError;
+
+            double balanceBefore = getBalance(conn, companyAccount);
+
+            String batchId = "BATCH-ACH-" + System.currentTimeMillis();
+            double totalAmount = records.stream().mapToDouble(r -> r.amount).sum();
+
+            createBatch(conn, batchId, companyAccount, records.size(),
+                    AppConfig.PAY_TYPE_ACH);
+
+            // Validate and sort
+            List<ACHRecord> validRecords = new ArrayList<>();
+            int successCount = 0, failedCount = 0, suspenseCount = 0;
+            double successAmount = 0, suspenseAmount = 0;
+
+            for (ACHRecord rec : records) {
+                ValidationResult vr = ValidationEngine.validateACH(rec);
+
+                if (vr.valid) {
+                    validRecords.add(rec);
+                    successCount++;
+                    successAmount += rec.amount;
+
+                    logTransaction(conn, batchId, rec.iban, rec.employeeName,
+                            rec.amount, "SUCCESS", null);
+
+                } else if ("INVALID_AMOUNT".equals(vr.errorCode)
+                        || "AMOUNT_EXCEEDED".equals(vr.errorCode)) {
+                    failedCount++;
+                    logTransaction(conn, batchId, rec.iban, rec.employeeName,
+                            rec.amount, "FAILED", vr.errorMessage);
+
+                } else {
+                    // IBAN validation failed → SUSPENSE
+                    suspenseCount++;
+                    suspenseAmount += rec.amount;
+                    FlexCubeService.createACHSuspense(
+                            conn, batchId, rec, vr.errorMessage);
+                }
+            }
+
+            // Insert valid ACH records
+            if (!validRecords.isEmpty()) {
+                FlexCubeService.insertIntoACHClearing(
+                        conn, validRecords, batchId, companyAccount, branchCode);
+
+                // Debit company for ACH transfers
+                debitCompanyBalance(conn, companyAccount, successAmount);
+            }
+
+            updateBatch(conn, batchId, successCount, failedCount,
+                    0, suspenseCount, successAmount);
+
+            DBHelper.insertAudit(conn, "BATCH_COMPLETED", "BATCH", batchId,
+                    "ACH batch: S=" + successCount + " F=" + failedCount
+                            + " SU=" + suspenseCount,
+                    "SYSTEM", "127.0.0.1");
+
+            conn.commit();
+
+            double balanceAfter = getBalance(conn, companyAccount);
+
+            return buildResponse(batchId, records.size(), successCount,
+                    failedCount, 0, suspenseCount,
+                    successAmount, suspenseAmount,
+                    balanceBefore, balanceAfter, "ACH");
+        }
+    }
+
+    // ================================================================
+    // ================== WALKIN PROCESSING (NEW) =====================
+    // ================================================================
+
+    private String processWalkin(String csvData, String companyAccount,
+                                 String branchCode) throws Exception {
+
+        String[] lines = csvData.split("\n");
+        if (lines.length < 2) return "{\"error\":\"CSV has no data rows\"}";
+
+        String headerLine = lines[0].trim();
+        int[] cols = CsvUtil.resolveWalkinColumns(headerLine);
+        int nameCol = CsvUtil.resolveNameColumn(headerLine);
+        int nidIdx = cols[0], branchIdx = cols[1], amtIdx = cols[2];
+
+        if (nidIdx < 0) return "{\"error\":\"CSV missing 'national_id' column\"}";
+        if (amtIdx < 0) return "{\"error\":\"CSV missing 'amount' column\"}";
+
+        // Parse records
+        List<WalkinRecord> records = new ArrayList<>();
+        for (int i = 1; i < lines.length; i++) {
+            String line = lines[i].trim();
+            if (line.isEmpty()) continue;
+            String[] parts = line.split(",");
+
+            String name = nameCol >= 0 && nameCol < parts.length
+                    ? CsvUtil.stripQuotes(parts[nameCol]) : "Unknown";
+            String nid = nidIdx < parts.length
+                    ? CsvUtil.stripQuotes(parts[nidIdx]).replaceAll("[^0-9]", "") : "";
+            String pickupBranch = branchIdx >= 0 && branchIdx < parts.length
+                    ? CsvUtil.stripQuotes(parts[branchIdx]) : branchCode;
+            double amount = 0;
+            try {
+                amount = Double.parseDouble(
+                        CsvUtil.stripQuotes(amtIdx < parts.length ? parts[amtIdx] : "0")
+                                .replaceAll("[^0-9.\\-]", ""));
+            } catch (NumberFormatException e) { /* skip */ }
+
+            if (!nid.isEmpty()) {
+                records.add(new WalkinRecord(name, nid, amount, "EGP", pickupBranch, i + 1));
+            }
+        }
+
+        if (records.isEmpty()) return "{\"error\":\"No valid Walk-in records found\"}";
+
+        // Process with database
+        try (Connection conn = DBHelper.getConnection()) {
+            conn.setAutoCommit(false);
+
+            // Validate company account
+            String companyError = validateCompanyAccount(conn, companyAccount, records);
+            if (companyError != null) return companyError;
+
+            double balanceBefore = getBalance(conn, companyAccount);
+
+            String batchId = "BATCH-WLK-" + System.currentTimeMillis();
+
+            createBatch(conn, batchId, companyAccount, records.size(),
+                    AppConfig.PAY_TYPE_WALKIN);
+
+            // Validate and sort
+            List<WalkinRecord> validRecords = new ArrayList<>();
+            int successCount = 0, failedCount = 0, suspenseCount = 0;
+            double successAmount = 0, suspenseAmount = 0;
+
+            for (WalkinRecord rec : records) {
+                ValidationResult vr = ValidationEngine.validateWalkin(rec);
+
+                if (vr.valid) {
+                    validRecords.add(rec);
+                    successCount++;
+                    successAmount += rec.amount;
+
+                    logTransaction(conn, batchId, "NID:" + rec.nationalId,
+                            rec.beneficiaryName, rec.amount, "SUCCESS", null);
+
+                } else if ("INVALID_AMOUNT".equals(vr.errorCode)
+                        || "AMOUNT_EXCEEDED".equals(vr.errorCode)) {
+                    failedCount++;
+                    logTransaction(conn, batchId, "NID:" + rec.nationalId,
+                            rec.beneficiaryName, rec.amount, "FAILED", vr.errorMessage);
+
+                } else {
+                    // NID validation failed → SUSPENSE
+                    suspenseCount++;
+                    suspenseAmount += rec.amount;
+                    FlexCubeService.createWalkinSuspense(
+                            conn, batchId, rec, vr.errorMessage);
+                }
+            }
+
+            // Insert valid Walk-in records
+            if (!validRecords.isEmpty()) {
+                FlexCubeService.createNationalIDRemittance(
+                        conn, validRecords, batchId, companyAccount, branchCode);
+
+                // Debit company for remittances
+                debitCompanyBalance(conn, companyAccount, successAmount);
+            }
+
+            updateBatch(conn, batchId, successCount, failedCount,
+                    0, suspenseCount, successAmount);
+
+            DBHelper.insertAudit(conn, "BATCH_COMPLETED", "BATCH", batchId,
+                    "Walkin batch: S=" + successCount + " F=" + failedCount
+                            + " SU=" + suspenseCount,
+                    "SYSTEM", "127.0.0.1");
+
+            conn.commit();
+
+            double balanceAfter = getBalance(conn, companyAccount);
+
+            return buildResponse(batchId, records.size(), successCount,
+                    failedCount, 0, suspenseCount,
+                    successAmount, suspenseAmount,
+                    balanceBefore, balanceAfter, "WALKIN");
+        }
+    }
+
+    // ================================================================
+    // ================== SHARED HELPER METHODS ========================
+    // ================================================================
+
+    private String validateCompanyAccount(Connection conn, String companyAccount,
+                                          List<?> records) throws SQLException {
+
+        // Check exists
+        ValidationResult vr = ValidationEngine.checkAccountExists(conn, companyAccount);
+        if (!vr.valid) {
+            return "{\"error\":\"Company account " + companyAccount + " not found\"}";
+        }
+
+        // Check active
+        vr = ValidationEngine.checkAccountActive(conn, companyAccount);
+        if (!vr.valid) {
+            return "{\"error\":\"Company account " + companyAccount
+                    + " is not active: " + vr.errorMessage + "\"}";
+        }
+
+        // Check balance
+        double balance = getBalance(conn, companyAccount);
+        double totalAmount = 0;
+        for (Object rec : records) {
+            if (rec instanceof PayrollRecord) totalAmount += ((PayrollRecord) rec).amount;
+            else if (rec instanceof ACHRecord) totalAmount += ((ACHRecord) rec).amount;
+            else if (rec instanceof WalkinRecord) totalAmount += ((WalkinRecord) rec).amount;
+        }
+
+        // Only check positive amounts
+        double positiveTotal = 0;
+        for (Object rec : records) {
+            double amt = 0;
+            if (rec instanceof PayrollRecord) amt = ((PayrollRecord) rec).amount;
+            else if (rec instanceof ACHRecord) amt = ((ACHRecord) rec).amount;
+            else if (rec instanceof WalkinRecord) amt = ((WalkinRecord) rec).amount;
+            if (amt > 0) positiveTotal += amt;
+        }
+
+        if (balance < positiveTotal) {
+            return "{\"error\":\"Company balance " + String.format("%.2f", balance)
+                    + " < required " + String.format("%.2f", positiveTotal) + "\"}";
+        }
+
+        return null; // No error
+    }
+
+    private double getBalance(Connection conn, String account) throws SQLException {
+        String sql = "SELECT ACY_CURR_BALANCE FROM FCUB147.STTM_CUST_ACCOUNT WHERE CUST_AC_NO = ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, account);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) return rs.getDouble(1);
+            }
+        }
+        return 0;
+    }
+
+    private void createBatch(Connection conn, String batchId, String companyAccount,
+                             int totalEmployees, String paymentType) throws SQLException {
+        String sql = "INSERT INTO PAYROLL_BATCHES "
+                + "(BATCH_ID, COMPANY_ACCOUNT, TOTAL_EMPLOYEES, STATUS, CREATED_BY, PAYMENT_TYPE) "
+                + "VALUES (?, ?, ?, 'PROCESSING', 'SYSTEM', ?)";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, batchId);
+            ps.setString(2, companyAccount);
+            ps.setInt(3, totalEmployees);
+            ps.setString(4, paymentType);
+            ps.executeUpdate();
+        }
+    }
+
+    private void updateBatch(Connection conn, String batchId,
+                             int success, int failed, int skipped, int suspense,
+                             double successAmount) throws SQLException {
+        String sql = "UPDATE PAYROLL_BATCHES SET "
+                + "SUCCESS_COUNT=?, FAILED_COUNT=?, SKIPPED_COUNT=?, SUSPENSE_COUNT=?, "
+                + "TOTAL_AMOUNT=?, STATUS='COMPLETED', PROCESSED_AT=CURRENT_TIMESTAMP "
+                + "WHERE BATCH_ID=?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, success);
+            ps.setInt(2, failed);
+            ps.setInt(3, skipped);
+            ps.setInt(4, suspense);
+            ps.setDouble(5, successAmount);
+            ps.setString(6, batchId);
+            ps.executeUpdate();
+        }
+    }
+
+    private String logTransaction(Connection conn, String batchId,
+                                  String account, String name, double amount,
+                                  String status, String errorMsg) throws SQLException {
+        String txnId = "TXN-" + java.util.UUID.randomUUID().toString()
+                .substring(0, 8).toUpperCase();
+        String sql = "INSERT INTO PAYROLL_TRANSACTIONS "
+                + "(TRANSACTION_ID, BATCH_ID, EMPLOYEE_ACCOUNT, EMPLOYEE_NAME, "
+                + "AMOUNT, CURRENCY, FLEXCUBE_STATUS, ERROR_MESSAGE) "
+                + "VALUES (?, ?, ?, ?, ?, 'EGP', ?, ?)";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, txnId);
+            ps.setString(2, batchId);
+            ps.setString(3, account);
+            ps.setString(4, name);
+            ps.setDouble(5, amount);
+            ps.setString(6, status);
+            ps.setString(7, errorMsg);
+            ps.executeUpdate();
+        }
+        return txnId;
+    }
+
+    private void simulateBalanceUpdate(Connection conn, String companyAccount,
+                                       List<PayrollRecord> records) throws SQLException {
+
+        String disableTrigger = "ALTER TRIGGER TRG_EXT_COREACCOUNT DISABLE";
+        String enableTrigger  = "ALTER TRIGGER TRG_EXT_COREACCOUNT ENABLE";
+
+        try (Statement stmt = conn.createStatement()) {
+            stmt.execute(disableTrigger);
+        }
+
+        try {
+            // Debit company
+            String debitSql = "UPDATE FCUB147.STTM_CUST_ACCOUNT "
+                    + "SET ACY_CURR_BALANCE = ACY_CURR_BALANCE - ?, "
+                    + "LCY_CURR_BALANCE = LCY_CURR_BALANCE - ? "
+                    + "WHERE CUST_AC_NO = ?";
+
+            // Credit employees
+            String creditSql = "UPDATE FCUB147.STTM_CUST_ACCOUNT "
+                    + "SET ACY_CURR_BALANCE = ACY_CURR_BALANCE + ?, "
+                    + "LCY_CURR_BALANCE = LCY_CURR_BALANCE + ? "
+                    + "WHERE CUST_AC_NO = ?";
+
+            double totalAmount = 0;
+            try (PreparedStatement psCredit = conn.prepareStatement(creditSql)) {
+                for (PayrollRecord rec : records) {
+                    totalAmount += rec.amount;
+                    psCredit.setDouble(1, rec.amount);
+                    psCredit.setDouble(2, rec.amount);
+                    psCredit.setString(3, rec.account);
+                    psCredit.addBatch();
+                }
+                psCredit.executeBatch();
+            }
+
+            try (PreparedStatement psDebit = conn.prepareStatement(debitSql)) {
+                psDebit.setDouble(1, totalAmount);
+                psDebit.setDouble(2, totalAmount);
+                psDebit.setString(3, companyAccount);
+                psDebit.executeUpdate();
+            }
+
+        } finally {
+            try (Statement stmt = conn.createStatement()) {
+                stmt.execute(enableTrigger);
+            }
+        }
+    }
+
+    private void debitCompanyBalance(Connection conn, String companyAccount,
+                                     double amount) throws SQLException {
+
+        String disableTrigger = "ALTER TRIGGER TRG_EXT_COREACCOUNT DISABLE";
+        String enableTrigger  = "ALTER TRIGGER TRG_EXT_COREACCOUNT ENABLE";
+
+        try (Statement stmt = conn.createStatement()) {
+            stmt.execute(disableTrigger);
+        }
+
+        try {
+            String sql = "UPDATE FCUB147.STTM_CUST_ACCOUNT "
+                    + "SET ACY_CURR_BALANCE = ACY_CURR_BALANCE - ?, "
+                    + "LCY_CURR_BALANCE = LCY_CURR_BALANCE - ? "
+                    + "WHERE CUST_AC_NO = ?";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setDouble(1, amount);
+                ps.setDouble(2, amount);
+                ps.setString(3, companyAccount);
+                ps.executeUpdate();
+            }
+        } finally {
+            try (Statement stmt = conn.createStatement()) {
+                stmt.execute(enableTrigger);
+            }
+        }
+    }
+
+    private String buildResponse(String batchId, int total,
+                                 int success, int failed, int skipped, int suspense,
+                                 double successAmount, double suspenseAmount,
+                                 double balBefore, double balAfter, String paymentType) {
+
+        return "{"
+                + "\"batchId\":\"" + batchId + "\","
+                + "\"paymentType\":\"" + paymentType + "\","
+                + "\"total\":" + total + ","
+                + "\"success\":" + success + ","
+                + "\"failed\":" + failed + ","
+                + "\"skipped\":" + skipped + ","
+                + "\"suspense\":" + suspense + ","
+                + "\"successCount\":" + success + ","
+                + "\"failedCount\":" + failed + ","
+                + "\"skippedCount\":" + skipped + ","
+                + "\"suspenseCount\":" + suspense + ","
+                + "\"totalRecords\":" + total + ","
+                + "\"successAmount\":\"" + String.format("%.2f", successAmount) + "\","
+                + "\"suspenseAmount\":\"" + String.format("%.2f", suspenseAmount) + "\","
+                + "\"companyBalanceBefore\":\"" + String.format("%.2f", balBefore) + "\","
+                + "\"companyBalanceAfter\":\"" + String.format("%.2f", balAfter) + "\","
+                + "\"message\":\"" + paymentType + " batch processed successfully\""
+                + "}";
     }
 }

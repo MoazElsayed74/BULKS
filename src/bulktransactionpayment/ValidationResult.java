@@ -11,6 +11,12 @@ public class ValidationResult {
         this.errorMessage = errorMessage;
     }
 
+    // Factory method - used by ValidationEngine
+    public static ValidationResult success() {
+        return new ValidationResult(true, null, null);
+    }
+
+    // Alias for success - backward compatibility
     public static ValidationResult ok() {
         return new ValidationResult(true, null, null);
     }

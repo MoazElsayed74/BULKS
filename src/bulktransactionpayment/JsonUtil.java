@@ -6,10 +6,16 @@ import java.nio.charset.StandardCharsets;
 
 public class JsonUtil {
 
+    // Original method - sends with 200 status
     public static void sendJson(HttpExchange t, String json) throws IOException {
+        sendJson(t, 200, json);
+    }
+
+    // Overloaded method - sends with custom status code
+    public static void sendJson(HttpExchange t, int statusCode, String json) throws IOException {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         t.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
-        t.sendResponseHeaders(200, bytes.length);
+        t.sendResponseHeaders(statusCode, bytes.length);
         try (OutputStream os = t.getResponseBody()) {
             os.write(bytes);
         }
@@ -28,10 +34,6 @@ public class JsonUtil {
         return (s == null) ? "" : s.trim();
     }
 
-    /**
-     * Extract a value from a simple JSON string.
-     * Handles multi-line string values (like CSV content) by counting escaped quotes.
-     */
     public static String extractJsonValue(String json, String key) {
         if (json == null || key == null) return "";
         String search = "\"" + key + "\"";
@@ -40,19 +42,17 @@ public class JsonUtil {
         idx = json.indexOf(":", idx + search.length());
         if (idx < 0) return "";
         idx++;
-        // Skip whitespace
         while (idx < json.length() && (json.charAt(idx) == ' ' || json.charAt(idx) == '\t'
                 || json.charAt(idx) == '\r' || json.charAt(idx) == '\n')) idx++;
         if (idx >= json.length()) return "";
 
         if (json.charAt(idx) == '"') {
-            // String value - find matching close quote (skip escaped quotes)
             int start = idx + 1;
             int end = start;
             while (end < json.length()) {
                 char c = json.charAt(end);
                 if (c == '\\') {
-                    end += 2; // skip escaped character
+                    end += 2;
                     continue;
                 }
                 if (c == '"') break;
@@ -60,7 +60,6 @@ public class JsonUtil {
             }
             if (end > start) {
                 String val = json.substring(start, end);
-                // Unescape common sequences
                 val = val.replace("\\n", "\n")
                         .replace("\\r", "\r")
                         .replace("\\t", "\t")
@@ -71,7 +70,6 @@ public class JsonUtil {
             return "";
         }
 
-        // Non-string value (number, boolean, null)
         int start = idx;
         int end = start;
         while (end < json.length() && json.charAt(end) != ','
@@ -82,6 +80,12 @@ public class JsonUtil {
         return json.substring(start, end).trim();
     }
 
+    // Overloaded readBody - accepts HttpExchange
+    public static String readBody(HttpExchange t) throws IOException {
+        return readBody(t.getRequestBody());
+    }
+
+    // Original readBody - accepts InputStream
     public static String readBody(InputStream is) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
         byte[] tmp = new byte[4096];

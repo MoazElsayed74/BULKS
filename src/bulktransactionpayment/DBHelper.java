@@ -30,7 +30,7 @@ public class DBHelper {
         return false;
     }
 
-    // ======================== AUDIT TRAIL (with connection) ========================
+    // ======================== AUDIT (with connection, 5 params) ========================
     public static void audit(Connection conn, String actionType, String entityType,
                              String entityId, String description, String userId) {
         try (PreparedStatement ps = conn.prepareStatement(
@@ -49,7 +49,28 @@ public class DBHelper {
         }
     }
 
-    // ======================== AUDIT TRAIL (auto-commit, own connection) ========================
+    // ======================== INSERT AUDIT (7 params - used by ProcessHandler) ========================
+    public static void insertAudit(Connection conn, String actionType, String entityType,
+                                   String entityId, String description,
+                                   String userId, String ipAddress) {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "INSERT INTO AUDIT_TRAIL (ACTION_TYPE, ENTITY_TYPE, ENTITY_ID, "
+                        + "DESCRIPTION, USER_ID, IP_ADDRESS) "
+                        + "VALUES (?, ?, ?, ?, ?, ?)")) {
+            ps.setString(1, actionType);
+            ps.setString(2, entityType);
+            ps.setString(3, entityId);
+            ps.setString(4, description != null && description.length() > 500
+                    ? description.substring(0, 500) : description);
+            ps.setString(5, userId);
+            ps.setString(6, ipAddress);
+            ps.executeUpdate();
+        } catch (Exception e) {
+            System.err.println("InsertAudit failed: " + e.getMessage());
+        }
+    }
+
+    // ======================== AUDIT (auto-commit, own connection) ========================
     public static void auditAutoCommit(String actionType, String entityType,
                                        String entityId, String description, String userId) {
         try (Connection conn = getConnection()) {
@@ -75,7 +96,7 @@ public class DBHelper {
         }
     }
 
-    // ======================== FORM PARSE (URL-encoded or JSON) ========================
+    // ======================== FORM PARSE ========================
     public static Map<String, String> parseForm(String body) {
         Map<String, String> map = new LinkedHashMap<>();
         if (body == null || body.trim().isEmpty()) return map;
@@ -130,19 +151,17 @@ public class DBHelper {
         for (String part : parts) {
             if (part.trim().isEmpty() || part.trim().equals("--")) continue;
 
-            // Find header/content separator
             int headerEnd = part.indexOf("\r\n\r\n");
-            int contentStart = 4; // length of \r\n\r\n
+            int contentStart = 4;
             if (headerEnd < 0) {
                 headerEnd = part.indexOf("\n\n");
-                contentStart = 2; // length of \n\n
+                contentStart = 2;
             }
             if (headerEnd < 0) continue;
 
             String header = part.substring(0, headerEnd);
             String content = part.substring(headerEnd + contentStart);
 
-            // Remove trailing \r\n or boundary markers
             if (content.endsWith("\r\n")) {
                 content = content.substring(0, content.length() - 2);
             } else if (content.endsWith("\n")) {
@@ -155,7 +174,6 @@ public class DBHelper {
                 content = content.substring(0, content.length() - 2);
             }
 
-            // Extract field name from Content-Disposition
             int nameIdx = header.indexOf("name=\"");
             if (nameIdx >= 0) {
                 int nameStart = nameIdx + 6;
@@ -163,8 +181,6 @@ public class DBHelper {
                 if (nameEnd > nameStart) {
                     String name = header.substring(nameStart, nameEnd);
                     map.put(name, content);
-
-                    // Debug: print what we parsed
                     System.out.println("[Multipart] Field: '" + name + "' = "
                             + (content.length() > 80
                             ? content.substring(0, 80) + "...(" + content.length() + " chars)"

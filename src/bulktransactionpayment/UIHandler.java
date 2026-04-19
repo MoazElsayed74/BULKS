@@ -265,12 +265,31 @@ public class UIHandler implements HttpHandler {
                 + "<div class='tab-panel active' id='panel-upload'>"
                 + "<div class='card'>"
                 + "<h3>📤 Upload Batch File (.csv)</h3>"
+
+                // Row 1: Company + Branch
                 + "<div class='form-row'>"
                 + "<div class='form-group'><label>Company Account (Debit From)</label>"
                 + "<input type='text' id='companyAccount' value='1' placeholder='e.g. 1'></div>"
                 + "<div class='form-group'><label>Branch Code</label>"
                 + "<input type='text' id='branchCode' value='000' placeholder='e.g. 000'></div>"
                 + "</div>"
+
+                // Row 2: Payment Type + Format Guide (NEW)
+                + "<div class='form-row'>"
+                + "<div class='form-group'><label>Payment Type</label>"
+                + "<select id='paymentType'>"
+                + "<option value='INTERNAL'>Internal Transfer</option>"
+                + "<option value='ACH'>ACH External (IBAN)</option>"
+                + "<option value='WALKIN'>Walk-in Remittance</option>"
+                + "</select></div>"
+                + "<div class='form-group'><label>Expected CSV Format</label>"
+                + "<div id='csvGuide' style='padding:10px;background:var(--gold-bg);border-radius:8px;"
+                + "border:1px solid #E0D5C5;font-size:12px;color:var(--text-light);margin-top:4px;'>"
+                + "account_number, employee_name, amount</div>"
+                + "</div>"
+                + "</div>"
+
+                // File upload
                 + "<div class='file-upload'>"
                 + "<div style='font-size:36px;'>📄</div>"
                 + "<div style='margin-top:8px;color:var(--text-light);'>Choose CSV file or drag & drop</div>"
@@ -362,12 +381,13 @@ public class UIHandler implements HttpHandler {
                 + "  if(name==='suspense')loadSuspense();"
                 + "}"
 
-                // PROCESS
+                // PROCESS (MODIFIED - sends paymentType)
                 + "function doProcess(){"
                 + "  let btn=document.getElementById('btnExecute');"
                 + "  let fileInput=document.getElementById('csvFile');"
                 + "  let company=document.getElementById('companyAccount').value;"
                 + "  let branch=document.getElementById('branchCode').value;"
+                + "  let ptype=document.getElementById('paymentType').value;"
                 + "  if(!company){alert('Enter company account');return;}"
                 + "  if(!fileInput.files.length){alert('Select a CSV file');return;}"
                 + "  btn.disabled=true; btn.textContent='Processing...';"
@@ -375,7 +395,7 @@ public class UIHandler implements HttpHandler {
                 + "  reader.onload=function(e){"
                 + "    let csv=e.target.result;"
                 + "    fetch('/process',{method:'POST',headers:{'Content-Type':'application/json'},"
-                + "      body:JSON.stringify({companyAccount:company,branchCode:branch,csv:csv})})"
+                + "      body:JSON.stringify({companyAccount:company,branchCode:branch,csv:csv,paymentType:ptype})})"
                 + "    .then(r=>r.json()).then(d=>{"
                 + "      btn.disabled=false; btn.textContent='⚡ Execute Bulk Payment';"
                 + "      if(d.error){alert(d.error);return;}"
@@ -385,10 +405,12 @@ public class UIHandler implements HttpHandler {
                 + "  reader.readAsText(fileInput.files[0]);"
                 + "}"
 
-                // SHOW RESULT
+                // SHOW RESULT (MODIFIED - shows payment type)
                 + "function showResult(d){"
                 + "  document.getElementById('resultContainer').style.display='block';"
-                + "  document.getElementById('resultTitle').textContent=d.message||'Batch Summary';"
+                + "  var title=d.message||'Batch Summary';"
+                + "  if(d.paymentType) title+=' ('+d.paymentType+')';"
+                + "  document.getElementById('resultTitle').textContent=title;"
                 + "  document.getElementById('resultBatch').textContent='Batch ID: '+d.batchId+' | Total Records: '+d.total;"
                 + "  document.getElementById('rSuccess').textContent=d.success||0;"
                 + "  document.getElementById('rFailed').textContent=d.failed||0;"
@@ -459,6 +481,19 @@ public class UIHandler implements HttpHandler {
                 + "    document.getElementById('suspenseTable').innerHTML=h;"
                 + "  }).catch(e=>document.getElementById('suspenseTable').innerHTML='Error: '+e);"
                 + "}"
+
+                // Payment Type change listener (NEW)
+                + "document.addEventListener('DOMContentLoaded',function(){"
+                + "  var sel=document.getElementById('paymentType');"
+                + "  if(sel){"
+                + "    sel.addEventListener('change',function(){"
+                + "      var f={'INTERNAL':'account_number, employee_name, amount',"
+                + "        'ACH':'employee_name, iban, bank_code, amount',"
+                + "        'WALKIN':'beneficiary_name, national_id, amount, pickup_branch'};"
+                + "      document.getElementById('csvGuide').textContent=f[sel.value]||'';"
+                + "    });"
+                + "  }"
+                + "});"
 
                 + "</script></body></html>";
     }
